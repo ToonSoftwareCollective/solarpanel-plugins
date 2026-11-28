@@ -1,0 +1,131 @@
+/////////             <version>1.0.0</version>
+/////////                     SOLEDGE2                        /////////////
+/////////  Plugin to extract SolarEdge Solar data for Toon via local Modbus TCP  ///////////////
+/////////                   By WickedMaster                  ///////////////
+/////////  2026-11: SolarEdge's cloud API V1 was retired (3 nov 2026). Instead of the V2
+/////////  cloud API (which needs a developer account, OAuth tokens that expire, and a
+/////////  2000 calls/month limit) this plugin reads the inverter directly over the local
+/////////  network via Modbus TCP - no account, no tokens, no rate limit.
+/////////  Requirements: Modbus TCP must be enabled on the inverter (Site Communication
+/////////  menu, normally installer-only - see the Toon forum for how to enable it
+/////////  yourself), and the Toon must be able to reach the inverter's IP on port 502.
+/////////  Fields: URL = IP address of the inverter. SiteID = Modbus Unit ID
+/////////  (leave empty for the default of 1).
+/////////  Modbus can't give a "today" figure (SolarEdge only exposes a lifetime energy
+/////////  counter) - that's fine, the app itself derives "today" from the running total.
+
+// Reads SunSpec inverter model registers 40069-40095 in one go (holding registers,
+// function code 0x03): covers power_ac (40083) + its scale factor (40084), and
+// energy_total (40093-40094, 32-bit) + its scale factor (40095).
+var MODBUS_START_REGISTER = 0x9c85  // 40069
+var MODBUS_QUANTITY = 27            // through 40095
+
+function toHex2(n){
+	var v = parseInt(n,10)
+	if (isNaN(v) || v < 0) v = 1
+	var h = v.toString(16)
+	if (h.length < 2) h = "0" + h
+	return h
+}
+
+function toHex4(n){
+	var h = n.toString(16)
+	while (h.length < 4) h = "0" + h
+	return h
+}
+
+function toSigned16(v){
+	return (v > 0x7FFF) ? (v - 0x10000) : v
+}
+
+// Byte offset of register at index `idx` within the response, counted from the start
+// of the register data (MBAP header 7 bytes + function code 1 byte + byte count 1 byte
+// = 9 bytes in), returned as a 4-char hex substring.
+function regHex(hex, idx){
+	var charOffset = (9 + idx*2) * 2
+	return hex.substr(charOffset, 4)
+}
+
+function getSolarData(passWord,userName,apiKey,siteid,urlString,totalValue){
+	if (debugOutput) console.log("*********SolarPanel Start SolarEdge Modbus TCP read")
+	var ip = urlString
+	var unitIdHex = toHex2(siteid)
+
+	// MBAP header (transaction id, protocol id 0, length-of-rest) + PDU
+	// (unit id, function 0x03 = read holding registers, start register, quantity).
+	var requestHex = "0001" + "0000" + "0006" + unitIdHex + "03" + toHex4(MODBUS_START_REGISTER) + toHex4(MODBUS_QUANTITY)
+
+	var doc1 = new XMLHttpRequest();
+	doc1.open("PUT", "file:///tmp/modbus.txt");
+	doc1.send(ip + ";" + requestHex);
+
+	var doc2 = new XMLHttpRequest();
+	doc2.open("PUT", "file:///tmp/tsc.command");
+	doc2.send("external-solarPanel");
+
+	// wacht op een response vanuit het TSC script
+	var onetime = true
+	solarEnphaseDelay(8000, function() {
+		if (onetime){
+			onetime = false
+			readModbusResponse(totalValue)
+		}
+	})
+}
+
+function readModbusResponse(totalValue){
+	if (debugOutput) console.log("*********SolarPanel Start readModbusResponse")
+	var http = new XMLHttpRequest()
+	var url = "file:///tmp/modbus_output.txt"
+	http.open("GET", url, true);
+	http.onreadystatechange = function() {
+		if (http.readyState === XMLHttpRequest.DONE) {
+			if (http.status === 200 || http.status === 300 || http.status === 302) {
+				try {
+					if (debugOutput) console.log(http.responseText)
+					var hex = http.responseText.replace(/[^0-9a-fA-F]/g, '')
+					// MBAP(7) + function code(1) + byte count(1) + 27 registers(54) = 63 bytes
+					if (hex.length < (9 + 27*2) * 2) {
+						if (debugOutput) console.log("*********SolarPanel Modbus response too short (no/offline inverter?)")
+						parseReturnData(0,totalValue,undefined,0,0,0,0, http.status,"error")
+						return
+					}
+					var funcCode = parseInt(hex.substr(14,2),16)
+					if ((funcCode & 0x80) !== 0) {
+						if (debugOutput) console.log("*********SolarPanel Modbus exception response, function: " + funcCode)
+						parseReturnData(0,totalValue,undefined,0,0,0,0, http.status,"error")
+						return
+					}
+
+					var powerRaw = toSigned16(parseInt(regHex(hex,14),16))
+					var powerScale = toSigned16(parseInt(regHex(hex,15),16))
+					var energyHi = parseInt(regHex(hex,24),16)
+					var energyLo = parseInt(regHex(hex,25),16)
+					var energyScale = toSigned16(parseInt(regHex(hex,26),16))
+
+					var currentPower = (powerRaw === -32768) ? 0 : Math.round(powerRaw * Math.pow(10,powerScale))
+					var energyRaw = energyHi * 65536 + energyLo
+					var newTotalValue = Math.round(energyRaw * Math.pow(10,energyScale))
+
+					if (isNaN(currentPower)) currentPower = 0
+					if (isNaN(newTotalValue)) newTotalValue = totalValue
+
+					if (debugOutput) console.log("*********SolarPanel currentPower: " + currentPower)
+					if (debugOutput) console.log("*********SolarPanel totalValue: " + newTotalValue)
+					// today2 (3rd arg) deliberately left undefined - SolarEdge Modbus only
+					// exposes a lifetime counter, the app itself derives "today" from the
+					// running total (see parseReturnData in SolarPanelApp.qml).
+					parseReturnData(currentPower,newTotalValue,undefined,0,0,0,0,http.status,"succes")
+				}
+				catch (e){
+					if (debugOutput) console.log("*********SolarPanel Modbus parse exception: " + e)
+					parseReturnData(0,totalValue,undefined,0,0,0,0, http.status,"error")
+				}
+			} else {
+				if (debugOutput) console.log("*********SolarPanel Modbus no response file: " + http.status)
+				parseReturnData(0,totalValue,undefined,0,0,0,0, http.status,"error")
+			}
+		}
+	}
+	http.send();
+}
