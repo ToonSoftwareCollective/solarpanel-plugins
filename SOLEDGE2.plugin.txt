@@ -1,4 +1,4 @@
-/////////             <version>1.0.0</version>
+/////////             <version>1.1.0</version>
 /////////                     SOLEDGE2                        /////////////
 /////////  Plugin to extract SolarEdge Solar data for Toon via local Modbus TCP  ///////////////
 /////////                   By WickedMaster                  ///////////////
@@ -8,9 +8,10 @@
 /////////  network via Modbus TCP - no account, no tokens, no rate limit.
 /////////  Requirements: Modbus TCP must be enabled on the inverter (Site Communication
 /////////  menu, normally installer-only - see the Toon forum for how to enable it
-/////////  yourself), and the Toon must be able to reach the inverter's IP on port 502.
-/////////  Fields: URL = IP address of the inverter. SiteID = Modbus Unit ID
-/////////  (leave empty for the default of 1).
+/////////  yourself), and the Toon must be able to reach the inverter's IP on the Modbus port.
+/////////  Fields: URL = IP address of the inverter. Default Modbus port is 502, but some
+/////////  SetApp models (e.g. SE3680H) use 1502 instead - if so, enter it as "IP:PORT"
+/////////  (e.g. 192.168.1.50:1502). SiteID = Modbus Unit ID (leave empty for the default of 1).
 /////////  Modbus can't give a "today" figure (SolarEdge only exposes a lifetime energy
 /////////  counter) - that's fine, the app itself derives "today" from the running total.
 
@@ -49,6 +50,17 @@ function regHex(hex, idx){
 function getSolarData(passWord,userName,apiKey,siteid,urlString,totalValue){
 	if (debugOutput) console.log("*********SolarPanel Start SolarEdge Modbus TCP read")
 	var ip = urlString
+	var port = "502"
+	// Allow "IP:PORT" in the URL field - the SunSpec default is 502, but some
+	// SetApp models (e.g. SE3680H) expose Modbus TCP on 1502 instead.
+	var colonIdx = ip.lastIndexOf(":")
+	if (colonIdx > -1) {
+		var portPart = ip.substr(colonIdx + 1)
+		if (/^[0-9]+$/.test(portPart)) {
+			port = portPart
+			ip = ip.substr(0, colonIdx)
+		}
+	}
 	var unitIdHex = toHex2(siteid)
 
 	// MBAP header (transaction id, protocol id 0, length-of-rest) + PDU
@@ -57,7 +69,7 @@ function getSolarData(passWord,userName,apiKey,siteid,urlString,totalValue){
 
 	var doc1 = new XMLHttpRequest();
 	doc1.open("PUT", "file:///tmp/modbus.txt");
-	doc1.send(ip + ";" + requestHex);
+	doc1.send(ip + ";" + port + ";" + requestHex);
 
 	var doc2 = new XMLHttpRequest();
 	doc2.open("PUT", "file:///tmp/tsc.command");
