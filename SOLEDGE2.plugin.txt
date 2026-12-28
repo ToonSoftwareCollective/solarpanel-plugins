@@ -1,4 +1,4 @@
-/////////             <version>1.1.0</version>
+/////////             <version>1.2.0</version>
 /////////                     SOLEDGE2                        /////////////
 /////////  Plugin to extract SolarEdge Solar data for Toon via local Modbus TCP  ///////////////
 /////////                   By WickedMaster                  ///////////////
@@ -11,7 +11,8 @@
 /////////  yourself), and the Toon must be able to reach the inverter's IP on the Modbus port.
 /////////  Fields: URL = IP address of the inverter. Default Modbus port is 502, but some
 /////////  SetApp models (e.g. SE3680H) use 1502 instead - if so, enter it as "IP:PORT"
-/////////  (e.g. 192.168.1.50:1502). SiteID = Modbus Unit ID (leave empty for the default of 1).
+/////////  (e.g. 192.168.1.50:1502). SiteID = Modbus Unit ID (leave empty for the default of 1;
+/////////  anything that is not a valid unit id, like an old cloud SiteID, also becomes 1).
 /////////  Modbus can't give a "today" figure (SolarEdge only exposes a lifetime energy
 /////////  counter) - that's fine, the app itself derives "today" from the running total.
 
@@ -23,7 +24,7 @@ var MODBUS_QUANTITY = 27            // through 40095
 
 function toHex2(n){
 	var v = parseInt(n,10)
-	if (isNaN(v) || v < 0) v = 1
+	if (isNaN(v) || v < 0 || v > 247) v = 1
 	var h = v.toString(16)
 	if (h.length < 2) h = "0" + h
 	return h
@@ -65,7 +66,10 @@ function getSolarData(passWord,userName,apiKey,siteid,urlString,totalValue){
 
 	// MBAP header (transaction id, protocol id 0, length-of-rest) + PDU
 	// (unit id, function 0x03 = read holding registers, start register, quantity).
-	var requestHex = "0001" + "0000" + "0006" + unitIdHex + "03" + toHex4(MODBUS_START_REGISTER) + toHex4(MODBUS_QUANTITY)
+	// The transaction id is echoed in the reply, so an old reply (or the reply of the
+	// other inverter, both use the same output file) is never mistaken for this one.
+	var transactionHex = toHex4(1 + Math.floor(Math.random() * 65000))
+	var requestHex = transactionHex + "0000" + "0006" + unitIdHex + "03" + toHex4(MODBUS_START_REGISTER) + toHex4(MODBUS_QUANTITY)
 
 	var doc1 = new XMLHttpRequest();
 	doc1.open("PUT", "file:///tmp/modbus.txt");
@@ -76,16 +80,20 @@ function getSolarData(passWord,userName,apiKey,siteid,urlString,totalValue){
 	doc2.send("external-solarPanel");
 
 	// wacht op een response vanuit het TSC script
+	waitForModbusResponse(8000, totalValue, transactionHex, 2)
+}
+
+function waitForModbusResponse(delay, totalValue, transactionHex, retries){
 	var onetime = true
-	solarEnphaseDelay(8000, function() {
+	solarEnphaseDelay(delay, function() {
 		if (onetime){
 			onetime = false
-			readModbusResponse(totalValue)
+			readModbusResponse(totalValue, transactionHex, retries)
 		}
 	})
 }
 
-function readModbusResponse(totalValue){
+function readModbusResponse(totalValue, transactionHex, retries){
 	if (debugOutput) console.log("*********SolarPanel Start readModbusResponse")
 	var http = new XMLHttpRequest()
 	var url = "file:///tmp/modbus_output.txt"
@@ -96,6 +104,16 @@ function readModbusResponse(totalValue){
 				try {
 					if (debugOutput) console.log(http.responseText)
 					var hex = http.responseText.replace(/[^0-9a-fA-F]/g, '')
+					// our own reply is not there yet: look again a bit later
+					if (hex.substr(0,4).toLowerCase() !== transactionHex) {
+						if (retries > 0) {
+							waitForModbusResponse(3000, totalValue, transactionHex, retries - 1)
+							return
+						}
+						if (debugOutput) console.log("*********SolarPanel no Modbus reply for this request")
+						parseReturnData(0,totalValue,undefined,0,0,0,0, http.status,"error")
+						return
+					}
 					// MBAP(7) + function code(1) + byte count(1) + 27 registers(54) = 63 bytes
 					if (hex.length < (9 + 27*2) * 2) {
 						if (debugOutput) console.log("*********SolarPanel Modbus response too short (no/offline inverter?)")
